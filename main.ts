@@ -16,6 +16,9 @@
 // - Each tranche exits on its target, on a trailing retracement once
 //   armed (only while in profit >= +10 bps), or as a stale exit (held
 //   >= 120 bars with gain >= +5 bps).
+// - Endgame (last 180 bars): no new buys; exits tighten to target
+//   +10 bps and tranches held >= 30 bars and no worse than -20 bps are
+//   sold, so the race does not end fully invested into a falling close.
 // - No stop-loss: in this market the price mean-reverts strongly enough
 //   that stops lock in losses and miss the recovery. Max drawdown in
 //   testing stays far below the 25% guardrail.
@@ -57,6 +60,19 @@ const PACE_TARGET_TRADES = 24;
 const PACE_WINDOW_BARS = 240;
 const LATE_AT_BAR = 1320; // from here, push hard if still short of trades
 const LATE_FILLS = 130;
+// Endgame: in the last 180 bars of the 1,440-bar window, stop buying and
+// flatten. The window ends with a forced sale at the last close, so a
+// tranche bought near the top and still underwater at the close locks in
+// its loss; taking small profits and cutting small losses in the last
+// three hours avoids ending the race fully invested into a falling close.
+// (Validated: without it the dev window loses ~$8; with it, +$7.8, and
+// the other 24 h regime stays positive at +$4.4.)
+const ENDGAME_BAR = 1260;
+const EG_TARGET_BPS = 10n;
+const EG_ARM_BPS = 8n;
+const EG_TRAIL_BPS = 6n;
+const EG_AGE = 30;
+const EG_LOSER_BPS = -20n;
 // Downtrend gate: 60-bar return below this (bps) pauses all buys.
 const TREND_BARS = 60;
 const TREND_DOWN_BPS = -60n;
@@ -186,6 +202,13 @@ class DipLadderBot {
       armBps = DOWN_ARM_BPS;
       trailBps = DOWN_TRAIL_BPS;
     }
+    // Endgame: flatten in the last 180 bars — tight exits, no new buys.
+    const endgame = scoredBars >= ENDGAME_BAR;
+    if (endgame) {
+      targetBps = EG_TARGET_BPS;
+      armBps = EG_ARM_BPS;
+      trailBps = EG_TRAIL_BPS;
+    }
 
     // Exits first: each open tranche is judged on its own entry.
     const orders: OrderInput[] = [];
@@ -198,6 +221,7 @@ class DipLadderBot {
         if (gain >= targetBps) sell = true;
         else if (maxGain >= armBps && gain >= MIN_TRAIL_GAIN_BPS && gain <= maxGain - trailBps) sell = true;
         else if (t.age >= STALE_BARS && gain >= STALE_GAIN_BPS) sell = true;
+        else if (endgame && t.age >= EG_AGE && gain >= EG_LOSER_BPS) sell = true;
         if (!sell) continue;
         const qty = t.qty > heldQty ? heldQty : t.qty;
         // A sell under the minimum notional at the latest close is
@@ -215,10 +239,11 @@ class DipLadderBot {
     }
 
     // Buys: one $100 tranche when the close dips a step below the anchor.
-    // In a downtrend no new buys at all. Buys need an up-tick close
-    // (the dip is turning) except in late-window push mode, and at least
-    // MIN_BUY_GAP_BARS since the previous buy.
-    if (!down && this.tranches.length < MAX_TRANCHES && state.cash >= SIZE_USDC) {
+    // In a downtrend no new buys at all, and none in the endgame.
+    // Buys need an up-tick close (the dip is turning) except in
+    // late-window push mode, and at least MIN_BUY_GAP_BARS since the
+    // previous buy.
+    if (!endgame && !down && this.tranches.length < MAX_TRANCHES && state.cash >= SIZE_USDC) {
       const tickUp = prevClose !== null && close > prevClose;
       const gapOk = batch.seq - this.lastBuySeq >= MIN_BUY_GAP_BARS;
       if (gapOk && (tickUp || late) && close * BPS <= this.anchor * (BPS - stepBps)) {
